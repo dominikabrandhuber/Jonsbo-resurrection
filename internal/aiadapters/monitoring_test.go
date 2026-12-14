@@ -341,6 +341,64 @@ func TestExistingSavedMonitoringUpdatesLoginDuringRefresh(t *testing.T) {
 	}
 }
 
+func TestStartupUpdateDoesNotWakePoll(t *testing.T) {
+	for _, mode := range []string{"monitoring", "detection"} {
+		t.Run(mode, func(t *testing.T) {
+			m, r, _ := testNativeManager(t)
+			defer m.cancel()
+			defer func() {
+				if m.rpc != nil {
+					m.rpc.Close()
+				}
+			}()
+			m.enabled[data.OpenAI] = mode == "monitoring"
+			r.startupUpdate, r.snapshotAuth = true, true
+
+			// Drive ten stable rounds at the shortest normal interval, then
+			// simulate an external logout before the next scheduled read.
+			for minute := 0; minute <= 10; minute++ {
+				want := "signed-in"
+				if minute == 10 {
+					r.mu.Lock()
+					r.accountType = "signed-out"
+					r.mu.Unlock()
+					want = "signed-out"
+				}
+				if mode == "monitoring" {
+					if err := m.refresh(data.OpenAI); (err != nil) != (want == "signed-out") {
+						t.Fatalf("minute %d: unexpected refresh result %v", minute, err)
+					}
+				} else {
+					m.check(data.OpenAI)
+				}
+				if got := m.actionStatus(data.OpenAI).Login; got != want {
+					t.Fatalf("minute %d: login %q, want %q", minute, got, want)
+				}
+				r.mu.Lock()
+				starts, notify := r.workerStarts, r.notify
+				r.mu.Unlock()
+				if starts != minute+1 {
+					t.Fatalf("minute %d: %d workers started, want %d", minute, starts, minute+1)
+				}
+				if len(m.wake) != 0 {
+					t.Fatal("startup account update queued another poll")
+				}
+				// Deliver a delayed notification even if detection closed the worker.
+				notify("account/updated", nil)
+				if len(m.wake) != 0 {
+					t.Fatal("late account update queued another poll")
+				}
+			}
+			if mode == "monitoring" {
+				m.rpc.notify("account/login/completed", nil)
+				if len(m.wake) == 0 {
+					t.Fatal("login completion did not wake polling")
+				}
+			}
+		})
+	}
+}
+
 func TestEnabledCodexPollReopensStartupCachedAuthentication(t *testing.T) {
 	m, r, observations := testNativeManager(t)
 	defer m.cancel()

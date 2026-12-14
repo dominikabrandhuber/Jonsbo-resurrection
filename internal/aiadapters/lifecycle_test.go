@@ -30,6 +30,8 @@ type fixtureRunner struct {
 	closeOnce                  sync.Once
 	snapshotAuth               bool
 	workerStarts               int
+	startupUpdate              bool
+	notify                     func(string, json.RawMessage)
 	accountDelay               time.Duration
 	forcedRefreshClearsAccount bool
 }
@@ -92,6 +94,8 @@ func (f *fixtureRunner) StartCodex(_ context.Context, _ string, home string, not
 	f.mu.Lock()
 	f.home = home
 	f.workerStarts++
+	f.notify = notify
+	startupUpdate := f.startupUpdate
 	snapshotAuth, initialType, initialEmail, initialQuotaID := f.snapshotAuth, f.accountType, f.accountEmail, f.quotaAccountID
 	f.mu.Unlock()
 	input, serverOutput := io.Pipe()
@@ -131,6 +135,9 @@ func (f *fixtureRunner) StartCodex(_ context.Context, _ string, home string, not
 			}
 			f.mu.Unlock()
 			if req.ID == 0 {
+				if startupUpdate && req.Method == "initialized" {
+					encoder.Encode(map[string]any{"method": "account/updated"})
+				}
 				continue
 			}
 			var result any = map[string]any{}
@@ -163,7 +170,7 @@ func (f *fixtureRunner) StartCodex(_ context.Context, _ string, home string, not
 				}
 				result = map[string]any{"accountId": quotaID, "rateLimits": map[string]any{"primary": map[string]any{"usedPercent": 42, "windowDurationMins": 10080}}}
 			case "account/usage/read":
-				result = map[string]any{"dailyUsageBuckets": []any{map[string]any{"startDate": "2026-10-07", "tokens": 1234}}}
+				result = map[string]any{"dailyUsageBuckets": []any{map[string]any{"startDate": time.Now().UTC().Format(time.DateOnly), "tokens": 1234}}}
 			}
 			encoder.Encode(map[string]any{"id": req.ID, "result": result})
 		}

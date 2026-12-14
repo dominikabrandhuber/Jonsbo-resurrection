@@ -184,6 +184,29 @@ Retention is bounded to 35 days, 128 sessions and 200,000 deduplication keys;
 capacity loss marks the data partial. Request IDs survive restarts to prevent
 replay from inflating counts. Unknown data is `null`, never a fabricated zero.
 
+### State writes and refresh timing
+
+The native Codex worker can report `account/updated` at startup. The next
+scheduled poll picks up external account changes, normally after 60–65 seconds
+plus polling time. Login completion and manual refresh can still request an
+earlier read.
+
+The module keeps live readings in memory. Freshness timestamps alone do not
+cause a save. During startup, a cached reading can therefore appear stale
+until the next successful poll. The first account quota establishes the
+offline cache. Subsequent quota, plan and activity changes share a save
+deadline one minute after the first change. A clean shutdown attempts to
+flush pending changes. A crash can lose this window of cached readings.
+Failed background saves retry after 5, 15 and then 60 seconds. While storage
+is unavailable, unsaved readings can remain in memory longer.
+
+New request IDs and token counts commit together before acknowledgement.
+Account switches, disconnects, changes to daily totals, context timestamps
+and retention cleanup also require a durable save. A durable save includes
+pending readings. Each such save still writes the complete `state-v1.json`.
+Keep one server per state directory. Hardware-only stats and monitor commands
+do not open the subscription store.
+
 ## Storage, monitoring and API
 
 The module is enabled by default. It detects native sign-in status without
