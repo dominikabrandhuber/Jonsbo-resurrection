@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
+	"log"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -47,6 +51,15 @@ type diskState struct {
 	UpdatedAt  time.Time                   `json:"updated_at"`
 }
 type Module struct {
+	// Serialize writers, allowing snapshots of the last published state during I/O.
+	writeMu         sync.Mutex
+	saved           diskState
+	flushAt         time.Time
+	retry           int
+	closeOnce       sync.Once
+	closeErr        error
+	encodedSize     int
+	oldestRequest   time.Time
 	mu              sync.RWMutex
 	state           diskState
 	dir             string
@@ -60,7 +73,8 @@ var _ module.Renderer = (*Module)(nil)
 var _ module.EventHandler = (*Module)(nil)
 
 func New(dir string) (*Module, error) {
-	m := &Module{dir: dir, now: time.Now, done: make(chan struct{}), state: diskState{Version: 1, Accounts: map[string]accountRecord{}, Linked: map[string]string{}, Sessions: map[string]data.Session{}, ContextAt: map[string]time.Time{}, Daily: map[string]map[string]int64{}, Dedup: map[string]time.Time{}}}
+	m := &Module{dir: dir, now: time.Now, done: make(chan struct{}), state: diskState{Version: 1, Accounts: map[string]accountRecord{}, Linked: map[string]string{}, Sessions: map[string]data.Session{}, ContextAt: map[string]time.Time{}, Daily: map[string]map[string]int64{}, LocalDaily: map[string]map[string]int64{}, Dedup: map[string]time.Time{}}}
+	m.saved = m.state
 	if dir == "" {
 		return m, nil
 	}
@@ -69,6 +83,8 @@ func New(dir string) (*Module, error) {
 	}
 	f, err := os.Open(filepath.Join(dir, "state-v1.json"))
 	if os.IsNotExist(err) {
+		initial, _ := json.Marshal(m.state)
+		m.encodedSize = len(initial)
 		return m, nil
 	}
 	if err != nil {
@@ -102,12 +118,19 @@ func New(dir string) (*Module, error) {
 	if len(m.state.LocalDaily) > 2 {
 		return nil, fmt.Errorf("%w: local history bounds", module.ErrInvalid)
 	}
+	m.saved = m.state
+	m.oldestRequest = oldest(m.state.Dedup)
+	encoded, err := json.Marshal(m.state)
+	if err != nil {
+		return nil, err
+	}
+	m.encodedSize = len(encoded)
 	return m, nil
 }
 func (*Module) Descriptor() module.Descriptor {
 	return module.Descriptor{ID: "ai-subscriptions", Name: "AI subscriptions", Version: "1.0.0", Description: "Subscription quotas and observed local/browser activity; unavailable fields remain unknown.", Views: []module.View{{ID: "overview", Width: 640, Height: 480}, {ID: "openai", Width: 640, Height: 180}, {ID: "claude", Width: 640, Height: 180}, {ID: "sessions", Width: 640, Height: 480}}}
 }
-func (m *Module) Run(ctx context.Context, publish module.Publish) error {
+func (m *Module) Run(ctx context.Context, publish module.Publish) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -122,12 +145,11 @@ func (m *Module) Run(ctx context.Context, publish module.Publish) error {
 	m.running = true
 	m.mu.Unlock()
 	defer func() {
+		if e := m.Close(); e != nil {
+			err = errors.Join(err, e)
+		}
 		m.mu.Lock()
 		m.running = false
-		if !m.closed {
-			m.closed = true
-			close(m.done)
-		}
 		m.mu.Unlock()
 	}()
 	ticker := time.NewTicker(time.Second)
@@ -145,19 +167,28 @@ func (m *Module) Run(ctx context.Context, publish module.Publish) error {
 		case <-m.done:
 			return nil
 		case <-ticker.C:
+			if e := m.flush(ctx, m.now(), false); e != nil && ctx.Err() == nil {
+				log.Print("AI state save failed, retry scheduled")
+			}
 		}
 	}
 }
 
 // Close detaches this module. Adapter ownership remains with the controller.
 func (m *Module) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.closed {
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
 		m.closed = true
 		close(m.done)
-	}
-	return nil
+		m.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		m.closeErr = m.flush(ctx, m.now(), true)
+		if m.closeErr != nil {
+			log.Print("AI state save failed during shutdown")
+		}
+	})
+	return m.closeErr
 }
 func (m *Module) HandleEvent(ctx context.Context, e module.Event) error {
 	if err := ctx.Err(); err != nil {
@@ -287,25 +318,13 @@ func validate(o data.Observation, now time.Time) error {
 	}
 	return nil
 }
-func clone[T any](v T) T { b, _ := json.Marshal(v); var c T; _ = json.Unmarshal(b, &c); return c }
-func (m *Module) Observe(ctx context.Context, o data.Observation) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return module.ErrUnavailable
-	}
-	now := m.now()
-	if err := validate(o, now); err != nil {
-		return err
-	}
-	next := clone(m.state)
-	if next.LocalDaily == nil {
-		next.LocalDaily = map[string]map[string]int64{}
-	}
-	prune(&next, now)
+
+type capacityError string
+
+func (e capacityError) Error() string { return string(e) }
+
+// apply updates a private draft. Unchanged maps can still be shared with readers.
+func (next *diskState) apply(o data.Observation, now time.Time, mode *saveMode) error {
 	// An adapter can report lost authentication without knowing an identity.
 	// Preserve the linked account's cached values until an explicit disconnect.
 	if o.Kind == "account" && o.AccountKey == "" && o.Connection != "connected" {
@@ -322,6 +341,12 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 		return fmt.Errorf("%w: unverified account attribution", module.ErrInvalid)
 	}
 	if o.Kind == "disconnect" {
+		*mode = durableSave
+		next.Accounts = maps.Clone(next.Accounts)
+		next.Linked = maps.Clone(next.Linked)
+		next.Daily = maps.Clone(next.Daily)
+		next.Sessions = maps.Clone(next.Sessions)
+		next.ContextAt = maps.Clone(next.ContextAt)
 		if o.AccountKey == "" {
 			o.AccountKey = next.Linked[o.Provider]
 		}
@@ -340,7 +365,7 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 	} else {
 		if o.Kind == "account" {
 			if !known && len(next.Accounts) >= 128 {
-				return m.limit(ctx, "account limit")
+				return capacityError("account limit")
 			}
 			if !known {
 				record.Provider = data.Provider{ID: o.Provider, AccountKey: o.AccountKey, Quotas: []data.Quota{}}
@@ -356,38 +381,54 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 				record.Provider.UpdatedAt = o.ObservedAt
 				linkedAccount := next.Accounts[key(o.Provider, next.Linked[o.Provider])]
 				if !o.ObservedAt.Before(linkedAccount.Provider.UpdatedAt) {
-					next.Linked[o.Provider] = o.AccountKey
+					if old, ok := next.Linked[o.Provider]; !ok || old != o.AccountKey {
+						next.Linked = maps.Clone(next.Linked)
+						next.Linked[o.Provider] = o.AccountKey
+						*mode = durableSave
+					}
 				}
 			}
 		}
-		if known || o.Kind == "account" {
+		if o.Kind == "account" || known && (len(o.Quotas) > 0 || len(o.DailyUsage) > 0) {
 			if len(o.Quotas) > 0 && !o.ObservedAt.Before(record.Provider.UpdatedAt.Add(-time.Second)) {
-				record.Provider.Quotas = clone(o.Quotas)
+				record.Provider.Quotas = updatedQuotas(record.Provider.Quotas, o.Quotas)
 				record.Provider.Capabilities.AccountQuota = true
 			}
 			if len(o.DailyUsage) > 0 && !o.ObservedAt.Before(record.AuthorityAt) {
 				record.Daily = map[string]int64{}
+				cutoff := dailyCutoff(now)
 				for _, d := range o.DailyUsage {
-					record.Daily[d.Date] = d.Tokens
+					if d.Date >= cutoff {
+						record.Daily[d.Date] = d.Tokens
+					}
 				}
 				record.AuthorityAt = o.ObservedAt
 				record.Complete = o.Complete
 				record.Provider.Capabilities.AccountTokens = true
 			}
+			*mode = max(*mode, accountChange(next.Accounts[accountKey], record))
+			next.Accounts = maps.Clone(next.Accounts)
 			next.Accounts[accountKey] = record
 		}
 		if o.SessionID != "" {
 			sk := key(o.Provider, o.AccountKey, o.SessionID)
 			s, exists := next.Sessions[sk]
+			next.Sessions = maps.Clone(next.Sessions)
 			closedBrowser := o.Kind == "session" && o.Source == "browser" && o.Activity == "completed"
 			if closedBrowser {
 				if exists && !o.ObservedAt.Before(s.ObservedAt) {
+					*mode = durableSave
+					next.ContextAt = maps.Clone(next.ContextAt)
 					delete(next.Sessions, sk)
 					delete(next.ContextAt, sk)
 				}
 			} else {
-				if !exists && len(next.Sessions) >= maxSessions && !reclaimSession(&next, now) {
-					return m.limit(ctx, "session limit")
+				if !exists && len(next.Sessions) >= maxSessions {
+					*mode = durableSave
+					next.ContextAt = maps.Clone(next.ContextAt)
+					if !reclaimSession(next, now) {
+						return capacityError("session limit")
+					}
 				}
 				if !exists {
 					s = data.Session{Provider: o.Provider, AccountKey: o.AccountKey, ID: o.SessionID, Source: o.Source, Activity: "unknown"}
@@ -409,8 +450,12 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 					}
 				}
 				if (o.Kind == "context" || o.Context != nil) && !o.ObservedAt.Before(next.ContextAt[sk]) {
-					s.Context = clone(o.Context)
-					next.ContextAt[sk] = o.ObservedAt
+					if !next.ContextAt[sk].Equal(o.ObservedAt) || !reflect.DeepEqual(s.Context, o.Context) {
+						*mode = durableSave
+						next.ContextAt = maps.Clone(next.ContextAt)
+						s.Context = copyContext(o.Context)
+						next.ContextAt[sk] = o.ObservedAt
+					}
 				}
 				if o.Provider == data.Claude && o.Source == "claude-statusline" && o.AuthMode != "api" && o.Kind == "quota" {
 					var latest time.Time
@@ -420,8 +465,11 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 						}
 					}
 					if !o.ObservedAt.Before(latest) {
-						s.LocalQuotas = clone(o.Quotas)
+						s.LocalQuotas = updatedQuotas(s.LocalQuotas, o.Quotas)
 					}
+				}
+				if !exists || sessionChanged(next.Sessions[sk], s) {
+					*mode = max(*mode, deferredSave)
 				}
 				next.Sessions[sk] = s
 			}
@@ -430,10 +478,12 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 			dk := key(o.Provider, o.AccountKey, o.RequestID)
 			if _, duplicate := next.Dedup[dk]; !duplicate {
 				if len(next.Dedup) >= maxDedup {
-					return m.limit(ctx, "deduplication limit")
+					return capacityError("deduplication limit")
 				}
 				n, _ := tokenTotal(*o.Tokens, o.Provider)
 				if o.Provider == data.Claude && o.AccountKey == "" && o.Source == "claude-otel" && o.AuthMode != "api" && o.ObservedAt.In(budapest).Format("2006-01-02") >= dailyCutoff(now) {
+					next.LocalDaily = maps.Clone(next.LocalDaily)
+					next.LocalDaily[o.Provider] = maps.Clone(next.LocalDaily[o.Provider])
 					if next.LocalDaily[o.Provider] == nil {
 						next.LocalDaily[o.Provider] = map[string]int64{}
 					}
@@ -460,6 +510,8 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 				}
 				if known && record.Provider.AuthMode == "subscription" && o.ObservedAt.In(budapest).Format("2006-01-02") >= dailyCutoff(now) {
 					date := o.ObservedAt.In(budapest).Format("2006-01-02")
+					next.Daily = maps.Clone(next.Daily)
+					next.Daily[accountKey] = maps.Clone(next.Daily[accountKey])
 					if next.Daily[accountKey] == nil {
 						next.Daily[accountKey] = map[string]int64{}
 					}
@@ -469,32 +521,18 @@ func (m *Module) Observe(ctx context.Context, o data.Observation) error {
 					}
 					next.Daily[accountKey][date] = prev + n
 				}
+				*mode = durableSave
+				next.Dedup = maps.Clone(next.Dedup)
 				next.Dedup[dk] = o.ObservedAt
 			}
 		}
 	}
 	next.UpdatedAt = now.UTC()
-	if err := m.persist(ctx, next); err != nil {
-		if err == errStorageLimit {
-			return m.limit(ctx, "storage limit")
-		}
-		return err
-	}
-	m.state = next
 	return nil
 }
 
 var errStorageLimit = fmt.Errorf("storage limit")
 
-func (m *Module) limit(ctx context.Context, why string) error {
-	next := clone(m.state)
-	next.Partial = true
-	if err := m.persist(ctx, next); err != nil {
-		return err
-	}
-	m.state = next
-	return fmt.Errorf("%w: %s; coverage partial", module.ErrUnavailable, why)
-}
 func (m *Module) persist(ctx context.Context, s diskState) error {
 	b, err := json.Marshal(s)
 	if err != nil {
@@ -533,7 +571,11 @@ func (m *Module) persist(ctx context.Context, s diskState) error {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	return replaceFile(ctx, name, filepath.Join(m.dir, "state-v1.json"))
+	if err := replaceFile(ctx, name, filepath.Join(m.dir, "state-v1.json")); err != nil {
+		return err
+	}
+	m.encodedSize = len(b)
+	return nil
 }
 
 var budapest = func() *time.Location {
@@ -559,11 +601,7 @@ func prune(s *diskState, now time.Time) {
 	}
 	cutoff := now.AddDate(0, 0, -historyDays)
 	day := dailyCutoff(now)
-	for k, at := range s.Dedup {
-		if at.Before(cutoff) {
-			delete(s.Dedup, k)
-		}
-	}
+
 	for k, v := range s.Sessions {
 		if v.ObservedAt.Before(cutoff) {
 			delete(s.Sessions, k)
@@ -650,7 +688,7 @@ func (m *Module) Snapshot() data.State {
 		ak, linked := m.state.Linked[id]
 		if linked {
 			a := m.state.Accounts[key(id, ak)]
-			p = clone(a.Provider)
+			p = copyProvider(a.Provider)
 			p.Partial = m.state.Partial
 			p.Stale = p.Connection != "connected" || now.Sub(p.UpdatedAt) > 180*time.Second
 			p.Coverage = "Observed local; partial"
@@ -695,7 +733,7 @@ func (m *Module) Snapshot() data.State {
 		if now.Sub(v.ObservedAt) > historyDays*24*time.Hour {
 			continue
 		}
-		v = clone(v)
+		v = copySession(v)
 		freshQuotas := v.LocalQuotas[:0]
 		for _, q := range v.LocalQuotas {
 			if now.Sub(q.ObservedAt) <= 180*time.Second && (q.ResetsAt == nil || q.ResetsAt.After(now)) {
@@ -719,7 +757,7 @@ func (m *Module) Snapshot() data.State {
 			p := &s.Providers[i]
 			if p.ID == v.Provider {
 				if len(v.LocalQuotas) > 0 && (len(p.LocalQuotas) == 0 || v.LocalQuotas[0].ObservedAt.After(p.LocalQuotas[0].ObservedAt)) {
-					p.LocalQuotas = clone(v.LocalQuotas)
+					p.LocalQuotas = copyQuotas(v.LocalQuotas)
 				}
 				if v.Source == "browser" {
 					p.Capabilities.BrowserActivity = true
