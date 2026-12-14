@@ -95,11 +95,6 @@ func serve(args []string) error {
 	if err = config.Validate(cfg); err != nil {
 		return err
 	}
-	runtime, err := newRuntime(cfg)
-	if err != nil {
-		return err
-	}
-	defer closeRuntime(runtime)
 	var log io.Writer = os.Stdout
 	if *logPath != "" {
 		f, e := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -121,6 +116,12 @@ func serve(args []string) error {
 		return err
 	}
 	defer release()
+	// Hold the server lock from the initial state load through the last flush.
+	runtime, err := newRuntime(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeRuntime(runtime)
 	token, err := config.Token(cfg.TokenFile)
 	if err != nil {
 		return err

@@ -18,6 +18,13 @@ import (
 	"time"
 )
 
+func hardwareConfig(interval time.Duration) config.Config {
+	// The server owns the subscription store, including periodic cleanup.
+	c := config.Config{Modules: make(map[string]config.Module)}
+	c.Modules["hardware"] = config.Module{Enabled: true, Options: json.RawMessage(fmt.Sprintf(`{"interval":%q}`, interval.String()))}
+	return c
+}
+
 func stats(args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	count := fs.Int("count", 1, "JSON samples, 0 means continuous")
@@ -29,9 +36,7 @@ func stats(args []string) error {
 	if fs.NArg() != 0 || *count < 0 || *interval < 500*time.Millisecond || *interval > time.Minute {
 		return fmt.Errorf("stats requires count >= 0 and interval 500ms..1m; no positional arguments")
 	}
-	c := config.Default()
-	c.Modules["hardware"] = config.Module{Enabled: true, Options: json.RawMessage(fmt.Sprintf(`{"interval":%q}`, interval.String()))}
-	r, err := newRuntime(c)
+	r, err := newRuntime(hardwareConfig(*interval))
 	if err != nil {
 		return err
 	}
@@ -140,9 +145,7 @@ func monitor(args []string) error {
 	if e != nil {
 		return e
 	}
-	cfg := config.Default()
-	cfg.Modules["hardware"] = config.Module{Enabled: true, Options: json.RawMessage(fmt.Sprintf(`{"interval":%q}`, interval.String()))}
-	r, e := newRuntime(cfg)
+	r, e := newRuntime(hardwareConfig(*interval))
 	if e != nil {
 		return e
 	}
