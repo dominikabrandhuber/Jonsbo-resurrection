@@ -1,5 +1,41 @@
 # Windows prototype verification
 
+## AI state I/O regression check · 2026-12-14
+
+Windows amd64, Ryzen 5 9600X, Go 1.27.1. Synthetic time and a temporary
+directory with 25,672 synthetic request keys. Initial creation is excluded.
+The test advances the clock one second per sample. File identity checks and
+a separate Windows GetProcessIoCounters run agreed on these results.
+
+| Input | File replacements | Sync calls on successful writes | Process write bytes |
+| --- | ---: | ---: | ---: |
+| 600 unchanged samples | 0 | 0 | 0 |
+| 600 changing quotas including final flush | 10 | 10 | 14,531,530 |
+| One new token-bearing request | 1 | 1 | 1,453,234 |
+
+Sync counts follow the single Sync per successful replacement in the writer.
+These are logical writes in an isolated module test. Physical SSD traffic,
+live subscription services and USB output were outside this measurement.
+The adapter test separately drives ten normal rounds in each monitoring mode
+and checks one worker per round, including delayed startup notifications.
+
+| Heartbeat with 25,672 keys | Bytes allocated per operation | Allocations per operation |
+| --- | ---: | ---: |
+| Memory-only before, 5 iterations | 18,213,209 | 102,946 |
+| Memory-only after, 5 iterations | 1,728 | 17 |
+| File-backed after, 1,000 iterations | 3,992 | 30 |
+
+Run the following checks from the repository root with Go on PATH.
+
+```powershell
+go test ./internal/aiadapters -run TestStartupUpdateDoesNotWakePoll -count=1
+go test ./modules/aisubscriptions -run TestDiskWriteBudget -v -count=1
+go test ./modules/aisubscriptions -run '^$' -bench BenchmarkObserveHeartbeat -benchmem -benchtime=5x
+go test ./modules/aisubscriptions -run '^$' -bench BenchmarkDiskHeartbeat -benchmem -benchtime=1000x
+```
+
+## Original hardware checks
+
 Date: 2026-09-17. Platform: Windows amd64, Go 1.27.1 (project-local archive SHA-256 checked against official release metadata).
 
 ## Hardware results
