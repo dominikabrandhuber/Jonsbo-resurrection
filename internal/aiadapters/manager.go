@@ -287,7 +287,9 @@ func (m *Manager) ensureCodex(ctx context.Context) error {
 		return err
 	}
 	rpc, err := m.runner.StartCodex(m.ctx, m.paths[data.OpenAI], home, func(method string, _ json.RawMessage) {
-		if method == "account/login/completed" || method == "account/updated" {
+		// Each poll starts a worker that can emit account/updated. Waking
+		// on that notification would immediately start another worker.
+		if method == "account/login/completed" {
 			m.signal()
 		}
 	})
