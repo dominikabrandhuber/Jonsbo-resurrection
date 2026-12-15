@@ -27,18 +27,20 @@ type usbConnection interface {
 type usbSession struct {
 	mu         sync.Mutex
 	connection usbConnection
+	sender     *display.Sender
 }
 
 func (s *usbSession) close() {
 	if s.connection != nil {
 		s.connection.Close()
 		s.connection = nil
+		s.sender = nil
 	}
 }
 
 // A failed frame is never retried in place. Reopen on the next refresh.
-func (s *usbSession) send(ctx context.Context, kind string, im image.Image) error {
-	_, err := display.Send(ctx, s.connection, kind, im)
+func (s *usbSession) send(ctx context.Context, im image.Image) error {
+	_, err := s.sender.Send(ctx, im)
 	if err != nil {
 		s.close()
 	}
@@ -64,7 +66,7 @@ func (driver *USBDriver) Send(ctx context.Context, selected device.Device, im im
 		persistent.mu.Lock()
 		defer persistent.mu.Unlock()
 		if persistent.connection != nil {
-			return persistent.send(ctx, selected.Kind, im)
+			return persistent.send(ctx, im)
 		}
 	}
 	enumerate := driver.enumerate
@@ -91,7 +93,8 @@ func (driver *USBDriver) Send(ctx context.Context, selected device.Device, im im
 		if err != nil {
 			return err
 		}
-		return persistent.send(ctx, d.Kind, im)
+		persistent.sender = display.NewSender(persistent.connection, d.Kind)
+		return persistent.send(ctx, im)
 	}
 	c, err := open(d)
 	if err != nil {

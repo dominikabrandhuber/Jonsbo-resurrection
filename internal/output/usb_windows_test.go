@@ -12,6 +12,8 @@ import (
 type testUSBConnection struct {
 	closes int
 	fail   bool
+	setups int
+	frames int
 }
 
 func (c *testUSBConnection) Write(b []byte) (int, error) {
@@ -22,8 +24,16 @@ func (c *testUSBConnection) Write(b []byte) (int, error) {
 }
 func (c *testUSBConnection) Read([]byte) (int, error)           { return 0, errors.New("unexpected read") }
 func (c *testUSBConnection) SetReadTimeout(time.Duration) error { return nil }
-func (c *testUSBConnection) Control(b []byte) (int, error)      { return len(b), nil }
-func (c *testUSBConnection) Close() error                       { c.closes++; return nil }
+func (c *testUSBConnection) Control(b []byte) (int, error) {
+	switch b[1] {
+	case 4:
+		c.setups++
+	case 1:
+		c.frames++
+	}
+	return len(b), nil
+}
+func (c *testUSBConnection) Close() error { c.closes++; return nil }
 
 func TestCyclopsConnectionLivesAcrossFramesAndRecovers(t *testing.T) {
 	d := device.Device{Serial: "RJK-TEST", Kind: "cyclops", Path: "hid-path"}
@@ -46,6 +56,9 @@ func TestCyclopsConnectionLivesAcrossFramesAndRecovers(t *testing.T) {
 	if len(connections) != 1 || connections[0].closes != 0 {
 		t.Fatal("connection closed between frames")
 	}
+	if c := connections[0]; c.setups != 1 || c.frames != 2 {
+		t.Fatalf("healthy connection: %d setups, %d frames", c.setups, c.frames)
+	}
 	connections[0].fail = true
 	if err := driver.Send(context.Background(), d, frame); err == nil {
 		t.Fatal("disconnect ignored")
@@ -64,6 +77,9 @@ func TestCyclopsConnectionLivesAcrossFramesAndRecovers(t *testing.T) {
 	}
 	if len(connections) != 2 {
 		t.Fatal("connection not reopened")
+	}
+	if c := connections[1]; c.setups != 1 || c.frames != 1 {
+		t.Fatalf("reopened connection: %d setups, %d frames", c.setups, c.frames)
 	}
 	if err := driver.Close(); err != nil {
 		t.Fatal(err)

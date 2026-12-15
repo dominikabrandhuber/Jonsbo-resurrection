@@ -44,7 +44,25 @@ func Dimensions(kind string) (int, int, error) {
 	}
 }
 
-func Send(ctx context.Context, t Transport, kind string, im image.Image) (result Result, err error) {
+// Sender belongs to one open transport. Its owner serializes frames and
+// discards it when the connection closes, including after a transfer error.
+type Sender struct {
+	transport         Transport
+	kind              string
+	cyclopsConfigured bool
+}
+
+func NewSender(t Transport, kind string) *Sender {
+	return &Sender{transport: t, kind: kind}
+}
+
+// Send is for a single frame on a fresh connection.
+func Send(ctx context.Context, t Transport, kind string, im image.Image) (Result, error) {
+	return NewSender(t, kind).Send(ctx, im)
+}
+
+func (sender *Sender) Send(ctx context.Context, im image.Image) (result Result, err error) {
+	kind := sender.kind
 	start := time.Now()
 	defer func() { result.ElapsedMS = time.Since(start).Milliseconds() }()
 	if err = ctx.Err(); err != nil {
@@ -57,9 +75,12 @@ func Send(ctx context.Context, t Transport, kind string, im image.Image) (result
 	if im == nil || im.Bounds().Dx() != w || im.Bounds().Dy() != h {
 		return result, fmt.Errorf("%s requires %dx%d image", kind, w, h)
 	}
-	s := session{ctx: ctx, transport: t, result: &result}
+	s := session{ctx: ctx, transport: sender.transport, result: &result}
 	if kind == "cyclops" {
-		err = s.cyclops(im)
+		err = s.cyclops(im, !sender.cyclopsConfigured)
+		if err == nil {
+			sender.cyclopsConfigured = true
+		}
 	} else if kind == "fan" {
 		err = s.fan(im)
 	} else {

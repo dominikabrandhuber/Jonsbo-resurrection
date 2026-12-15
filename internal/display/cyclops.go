@@ -12,7 +12,7 @@ import (
 // The protocol is from the official RJK CYCLOPS 1.3.6 application; see docs.
 type controlTransport interface{ Control([]byte) (int, error) }
 
-func (s *session) cyclops(im image.Image) error {
+func (s *session) cyclops(im image.Image, configure bool) error {
 	t, ok := s.transport.(controlTransport)
 	if !ok {
 		return fmt.Errorf("Cyclops requires USB control transfers")
@@ -29,9 +29,13 @@ func (s *session) cyclops(im image.Image) error {
 			binary.LittleEndian.PutUint16(frame[(y*240+x)*2:], pixel)
 		}
 	}
-	// Software applies mounting rotation. Reset the controller to 0 degrees and
-	// use the vendor default brightness (4 of 8) so old settings cannot rotate twice.
-	for _, command := range [][]byte{{0x81, 4, 0, 4, 0, 0, 0, 0x76}, {0x81, 1, 0, 0, 0, 0, 0, 0x7d}} {
+	// The controller can persist 0x81/0x04 even when the values are unchanged.
+	// Apply zero hardware rotation and brightness 4/8 once per open connection.
+	commands := [][]byte{{0x81, 4, 0, 4, 0, 0, 0, 0x76}, {0x81, 1, 0, 0, 0, 0, 0, 0x7d}}
+	if !configure {
+		commands = commands[1:]
+	}
+	for _, command := range commands {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}

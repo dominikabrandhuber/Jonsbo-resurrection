@@ -99,9 +99,13 @@ source remain in ignored research directories and are not distributed.
 - Vendor/product: decimal 7994/45352, hexadecimal `1F3A:B128`.
 - Class SET_REPORT: request type `0x21`, request `0x09`, value `0x0300`,
   interface zero, eight-byte payload. The sum of its bytes is `0xFF` modulo 256.
-- Brightness/orientation: `81 04 00 04 00 00 00 76` uses zero device rotation
+- Once per open connection, `81 04 00 04 00 00 00 76` sets zero device rotation
   and vendor-default brightness 4/8. Mounting rotation is applied in software.
-- Begin frame: `81 01 00 00 00 00 00 7D`.
+  The firmware bundled with RJK CYCLOPS 1.3.6 calls `lcd_savework` for this
+  command even when the values are unchanged. Reopening after an error
+  initializes the new connection once.
+- Every frame, including animation and farewell frames, starts with
+  `81 01 00 00 00 00 00 7D` before the pixel data.
 - Image: top-down, little-endian RGB565, 240 × 240 × 2 = 115200 bytes,
   followed by 512 zero bytes, sent as 113 writes of 1024 bytes.
 - No input acknowledgement is read by the vendor application.

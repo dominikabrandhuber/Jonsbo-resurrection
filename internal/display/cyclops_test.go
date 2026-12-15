@@ -71,3 +71,31 @@ func TestCyclopsStopsOnShortTransferAndCancellation(t *testing.T) {
 		t.Fatal("missing control transport accepted")
 	}
 }
+
+func TestCyclopsSetupOncePerConnection(t *testing.T) {
+	setup := []byte{0x81, 4, 0, 4, 0, 0, 0, 0x76}
+	begin := []byte{0x81, 1, 0, 0, 0, 0, 0, 0x7d}
+	im := image.NewRGBA(image.Rect(0, 0, 240, 240))
+	for range 2 {
+		f := &cyclopsUSB{}
+		sender := NewSender(f, "cyclops")
+		for i := range 3 {
+			im.SetRGBA(0, 0, color.RGBA{R: uint8(i * 8), A: 255})
+			result, err := sender.Send(context.Background(), im)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 115712 + len(begin)
+			if i == 0 {
+				want += len(setup)
+			}
+			if result.BytesWritten != want || len(f.controls) != i+2 ||
+				!bytes.Equal(f.controls[0], setup) || !bytes.Equal(f.controls[i+1], begin) {
+				t.Fatalf("frame %d: %+v, controls %x", i, result, f.controls)
+			}
+			if len(f.writes) != (i+1)*113 || f.writes[i*113][1] != byte(i<<3) {
+				t.Fatalf("frame %d: missing or stale pixel data", i)
+			}
+		}
+	}
+}

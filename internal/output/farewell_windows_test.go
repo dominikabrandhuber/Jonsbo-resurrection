@@ -13,7 +13,6 @@ import (
 // model HID's per-transfer timeout; the context methods model cancellable I/O.
 type stalledFarewellConnection struct {
 	testUSBConnection
-	controls     int
 	stallControl bool
 }
 
@@ -31,17 +30,17 @@ func (c *stalledFarewellConnection) Control(b []byte) (int, error) {
 	return c.ControlContext(context.Background(), b)
 }
 func (c *stalledFarewellConnection) ControlContext(ctx context.Context, b []byte) (int, error) {
-	c.controls++
-	if c.stallControl && c.controls == 25 {
+	n, err := c.testUSBConnection.Control(b)
+	if c.stallControl && c.frames == 13 {
 		return c.transfer(ctx)
 	}
-	return len(b), nil
+	return n, err
 }
 func (c *stalledFarewellConnection) Write(b []byte) (int, error) {
 	return c.WriteContext(context.Background(), b)
 }
 func (c *stalledFarewellConnection) WriteContext(ctx context.Context, b []byte) (int, error) {
-	if !c.stallControl && c.controls == 26 {
+	if !c.stallControl && c.frames == 13 {
 		return c.transfer(ctx)
 	}
 	return len(b), nil
@@ -75,6 +74,31 @@ func TestFarewellCancelsStalledFinalTransfer(t *testing.T) {
 			if connection.closes != 1 {
 				t.Fatal("failed transfer was not closed after cancellation")
 			}
+			if connection.setups != 1 || connection.frames != 13 {
+				t.Fatalf("got %d setups and %d frame starts", connection.setups, connection.frames)
+			}
 		})
+	}
+}
+
+func TestCyclopsFarewellReusesLiveSetup(t *testing.T) {
+	d := device.Device{Serial: "FAKE-FAREWELL", Kind: "cyclops"}
+	c := &testUSBConnection{}
+	driver := &USBDriver{
+		enumerate: func() ([]device.Device, error) { return []device.Device{d}, nil },
+		open:      func(device.Device) (usbConnection, error) { return c, nil },
+	}
+	defer driver.Close()
+	m, err := New(&farewellSource{}, driver, []device.Device{d}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := m.screens[d.Serial]
+	if err := m.send(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	m.farewell(s)
+	if c.setups != 1 || c.frames != 14 || s.state.Status != "stopped" {
+		t.Fatalf("live and farewell: %d setups, %d frames, status %s", c.setups, c.frames, s.state.Status)
 	}
 }
